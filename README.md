@@ -12,6 +12,23 @@ the original's bytes: every build has the fixes and the ports' changes (there's 
 more), and nothing of the matching build (`asm/`, `link/`, the 2002 toolchain's build, the matching gates) is kept.
 **Matching work goes to gtasa-windows-matching**, not here ([Contributing](#contributing)).
 
+## This fork: Opus audio asset-size reduction
+
+This fork adds an optional **smaller on-disk audio format** (Opus) for GTA SA PC assets, with minimal runtime risk (decoded to the original PCM format on load / during stream decode; original formats still load as fallback).
+
+**What changed**
+- **SFX** (`audio/SFX/*.pak` + `audio/CONFIG/BankLkup.dat`): banks stored as Opus-compressed SFX (`SFXO` v1). On load, each sound is decoded back to 16-bit mono PCM into the normal bank slot, so the rest of the audio path is unchanged. (`src/Game/Audio/AEPCBankLoader.cpp`)
+- **Streams** (`audio/streams/*` + `audio/CONFIG/TrakLkup.dat`): tracks re-encoded as Ogg Opus (kept in the encrypted GTA stream container). The stream decoder falls back to Ogg Opus when Vorbis open fails, while still supporting original Vorbis streams. (`src/Game/Audio/AEVorbisDecoder.h/.cpp`)
+- **Build**: Linux CMake links `libopus` when available (`GTASA_HAVE_OPUS`).
+- **Conversion scripts**: `othertools/sfx_to_opus.py` and `othertools/streams_to_opus.py` (convert original assets; make backups first).
+
+**Results (original SA PC audio assets)**
+- SFX: **2.2G -> 291M** (~87% smaller)
+- Streams: **1.2G -> 561M** (~53% smaller, 64 kbps Opus)
+- Total audio (SFX+streams): **~3.4G -> ~0.85G**
+
+Streams shrink less than SFX because they were already compressed (Vorbis) and are many hours of stereo radio/ambience/cutscene audio (size is mostly bitrate × duration; going much below ~48–64 kbps Opus noticeably hurts quality).
+
 ## Getting started
 
 ```sh
