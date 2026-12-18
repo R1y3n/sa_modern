@@ -7,6 +7,7 @@
 // docs/symptoms/2026-11-22-0700-*). The class names are Android's, as PC's aren't known: the PC units have no code, and
 // the exe names no loader class.
 #include <string.h>
+#include <stdint.h>
 
 #include "AEMP3BankLoader.h"
 #include "AEAudioUtility.h"
@@ -14,9 +15,130 @@
 #include "../RwStuff/MemoryMgr.h"
 #include "../IOP/cdstream/CdStream.h"
 
+#ifdef GTASA_HAVE_OPUS
+#include <opus/opus.h>
+#endif
+
 // The numbers left bare in this file (#4452): the subscripts of UpdateVirtualChannels' FAKEMATCH block (the virtual
 // channels written out, explained there), a lone sound's first 4 sectors, the headroom's hundredths, the sectors' >> 11
 // (CDSTREAM_SECTOR_SIZE's 2048, as shifts) and the pak file name's buffer
+
+// Opus-compressed SFX bank format (on-disk). The runtime still uses raw 16-bit mono PCM in bank slots;
+// the loader decodes Opus to PCM on load. A bank starts with magic 'SFXO'.
+#define SFXO_MAGIC 0x4F584653u /* 'S','F','X','O' */
+#define SFXO_VERSION 1
+
+struct tOpusSoundEntry
+{
+    uint32_t compOffset;   // from start of bank file
+    uint32_t compSize;     // compressed payload bytes
+    uint32_t pcmSize;      // decompressed PCM bytes at the sound's original Frequency (16-bit mono)
+    uint16_t opusRate;     // Opus encode/decode sample rate (8000/12000/16000/24000/48000)
+    uint16_t frameSamples; // samples per Opus frame at opusRate
+};
+
+struct tOpusBankHeader
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t numSounds;
+    tSound sounds[SFX_BANK_MAX_SOUNDS];     // PCM metadata (BankOffset/LoopStartOffset/Frequency/Headroom)
+    tOpusSoundEntry comp[SFX_BANK_MAX_SOUNDS];
+};
+
+static bool IsOpusBank(const void *data, UInt32 size)
+{
+    if (size < 8)
+        return false;
+    uint32_t magic;
+    memcpy(&magic, data, sizeof(magic));
+    return magic == SFXO_MAGIC;
+}
+
+static bool DecodeOpusSound(const unsigned char *compData, UInt32 compSize,
+                            const tOpusSoundEntry &entry, UInt32 originalFreq,
+                            char *outPcm, UInt32 outPcmSize)
+{
+#ifdef GTASA_HAVE_OPUS
+    if (compSize < 2 || entry.pcmSize == 0 || entry.opusRate == 0 || entry.frameSamples == 0)
+        return false;
+    if (outPcmSize < entry.pcmSize)
+        return false;
+
+    int err = 0;
+    OpusDecoder *dec = opus_decoder_create((opus_int32)entry.opusRate, 1, &err);
+    if (err != OPUS_OK || !dec)
+        return false;
+
+    UInt32 origSamples = entry.pcmSize / 2;
+    UInt32 opusSamples = origSamples;
+    if (originalFreq != 0 && originalFreq != entry.opusRate)
+        opusSamples = (UInt32)(((uint64_t)origSamples * (uint64_t)entry.opusRate + originalFreq - 1) / originalFreq);
+
+    UInt32 opusCap = opusSamples + (UInt32)entry.frameSamples * 2;
+    int16_t *opusBuf = (int16_t *)CMemoryMgr::Malloc(opusCap * 2, 0);
+    if (!opusBuf)
+    {
+        opus_decoder_destroy(dec);
+        return false;
+    }
+
+    UInt32 produced = 0;
+    const unsigned char *ptr = compData;
+    const unsigned char *cend = compData + compSize;
+    while (ptr + 2 <= cend && produced < opusCap)
+    {
+        uint16_t nb;
+        memcpy(&nb, ptr, 2);
+        ptr += 2;
+        if (nb == 0 || ptr + nb > cend)
+            break;
+        int maxOut = (int)(opusCap - produced);
+        int n = opus_decode(dec, ptr, (opus_int32)nb, opusBuf + produced, maxOut, 0);
+        ptr += nb;
+        if (n < 0)
+            break;
+        produced += (UInt32)n;
+    }
+    opus_decoder_destroy(dec);
+
+    if (produced == 0)
+    {
+        CMemoryMgr::Free(opusBuf);
+        memset(outPcm, 0, outPcmSize);
+        return false;
+    }
+
+    if (originalFreq == entry.opusRate || originalFreq == 0)
+    {
+        UInt32 copyBytes = produced * 2;
+        if (copyBytes > entry.pcmSize) copyBytes = entry.pcmSize;
+        memcpy(outPcm, opusBuf, copyBytes);
+        if (copyBytes < outPcmSize)
+            memset(outPcm + copyBytes, 0, outPcmSize - copyBytes);
+        CMemoryMgr::Free(opusBuf);
+        return true;
+    }
+
+    // Linear resample from opusRate to originalFreq.
+    for (UInt32 i = 0; i < origSamples; i++)
+    {
+        uint64_t srcPos = (uint64_t)i * (uint64_t)produced;
+        UInt32 idx = (UInt32)(srcPos / origSamples);
+        UInt32 frac = (UInt32)(srcPos % origSamples);
+        int32_t s0 = opusBuf[idx < produced ? idx : produced - 1];
+        int32_t s1 = opusBuf[(idx + 1) < produced ? (idx + 1) : (produced - 1)];
+        ((int16_t *)outPcm)[i] = (int16_t)(s0 + ((s1 - s0) * (int32_t)frac) / (int32_t)origSamples);
+    }
+    if (entry.pcmSize < outPcmSize)
+        memset(outPcm + entry.pcmSize, 0, outPcmSize - entry.pcmSize);
+    CMemoryMgr::Free(opusBuf);
+    return true;
+#else
+    (void)compData; (void)compSize; (void)entry; (void)originalFreq; (void)outPcm; (void)outPcmSize;
+    return false;
+#endif
+}
 
 CAEMP3BankLoader::CAEMP3BankLoader()
 {
@@ -180,12 +302,33 @@ void CAEBankLoader::readAudioStreams()
         case BANK_REQUEST_READING_SOUND:
             if (ChannelStatus == 0 && pRequest->Sound != -1)
             {
-                memcpy(pRequest->pBankSlot->SRAMAddress + field_1c, pRequest->pData, pRequest->NumBytes);
-                m_pBankSlotData[pRequest->BankSlot].Bank = pRequest->Bank;
-                m_pBankSlotData[pRequest->BankSlot].Sounds[pRequest->Sound].BankOffset = 0;
-                m_pBankSlotData[pRequest->BankSlot].Sounds[(pRequest->Sound + 1) % SFX_BANK_MAX_SOUNDS].BankOffset =
-                    pRequest->NumBytes;
-                field_66c[pRequest->BankSlot] = pRequest->Sound;
+                // Opus single-sound: pBuffer starts with magic 'OPU1' + tOpusSoundEntry, then the read buffer.
+                uint32_t magic = 0;
+                if (pRequest->pBuffer)
+                    memcpy(&magic, pRequest->pBuffer, sizeof(magic));
+                if (magic == 0x3155504Fu /* 'OPU1' */)
+                {
+                    tOpusSoundEntry ce;
+                    memcpy(&ce, (char *)pRequest->pBuffer + 4, sizeof(ce));
+                    unsigned char *comp = (unsigned char *)pRequest->pData;
+                    char *dst = pRequest->pBankSlot->SRAMAddress + field_1c;
+                    DecodeOpusSound(comp, ce.compSize, ce, m_pBankSlotData[pRequest->BankSlot].Sounds[pRequest->Sound].Frequency,
+                                    dst, ce.pcmSize);
+                    m_pBankSlotData[pRequest->BankSlot].Bank = pRequest->Bank;
+                    m_pBankSlotData[pRequest->BankSlot].Sounds[pRequest->Sound].BankOffset = 0;
+                    m_pBankSlotData[pRequest->BankSlot].Sounds[(pRequest->Sound + 1) % SFX_BANK_MAX_SOUNDS].BankOffset =
+                        ce.pcmSize;
+                    field_66c[pRequest->BankSlot] = pRequest->Sound;
+                }
+                else
+                {
+                    memcpy(pRequest->pBankSlot->SRAMAddress + field_1c, pRequest->pData, pRequest->NumBytes);
+                    m_pBankSlotData[pRequest->BankSlot].Bank = pRequest->Bank;
+                    m_pBankSlotData[pRequest->BankSlot].Sounds[pRequest->Sound].BankOffset = 0;
+                    m_pBankSlotData[pRequest->BankSlot].Sounds[(pRequest->Sound + 1) % SFX_BANK_MAX_SOUNDS].BankOffset =
+                        pRequest->NumBytes;
+                    field_66c[pRequest->BankSlot] = pRequest->Sound;
+                }
                 CMemoryMgr::Free(pRequest->pBuffer);
                 pRequest->Bank = -1;
                 pRequest->BankSlot = -1;
@@ -200,8 +343,77 @@ void CAEBankLoader::readAudioStreams()
         case BANK_REQUEST_READING:
             if (ChannelStatus == 0)
             {
-                if (pRequest->Sound == -1)
+                if (IsOpusBank(pRequest->pData, sizeof(tOpusBankHeader)))
                 {
+                    tOpusBankHeader *pOpus = (tOpusBankHeader *)pRequest->pData;
+                    if (pRequest->Sound == -1)
+                    {
+                        // Full opus bank: decode every sound into the slot's PCM buffer.
+                        memcpy(m_pBankSlotData[pRequest->BankSlot].Sounds, pOpus->sounds,
+                               sizeof(tSound) * SFX_BANK_MAX_SOUNDS);
+                        m_pBankSlotData[pRequest->BankSlot].Bank = pRequest->Bank;
+                        m_pBankSlotData[pRequest->BankSlot].NumSounds = (Int16)pOpus->numSounds;
+                        field_66c[pRequest->BankSlot] = -1;
+                        for (int s = 0; s < pOpus->numSounds && s < SFX_BANK_MAX_SOUNDS; s++)
+                        {
+                            tOpusSoundEntry &ce = pOpus->comp[s];
+                            if (ce.compSize == 0 || ce.pcmSize == 0)
+                                continue;
+                            unsigned char *comp = (unsigned char *)pRequest->pData + ce.compOffset;
+                            char *dst = pRequest->pBankSlot->SRAMAddress + field_1c + pOpus->sounds[s].BankOffset;
+                            UInt32 slotCap = m_pBankSlotData[pRequest->BankSlot].NumBytes - pOpus->sounds[s].BankOffset;
+                            DecodeOpusSound(comp, ce.compSize, ce, pOpus->sounds[s].Frequency, dst,
+                                            ce.pcmSize <= slotCap ? ce.pcmSize : slotCap);
+                        }
+                        CMemoryMgr::Free(pRequest->pBuffer);
+                        pRequest->Bank = -1;
+                        pRequest->BankSlot = -1;
+                        pRequest->Sound = -1;
+                        pRequest->pBuffer = NULL;
+                        pRequest->Status = BANK_REQUEST_FREE;
+                        field_666--;
+                    }
+                    else
+                    {
+                        // Single sound from opus bank: issue a read for the compressed payload.
+                        memcpy(m_pBankSlotData[pRequest->BankSlot].Sounds, pOpus->sounds,
+                               sizeof(tSound) * SFX_BANK_MAX_SOUNDS);
+                        m_pBankSlotData[pRequest->BankSlot].Bank = -1;
+                        m_pBankSlotData[pRequest->BankSlot].NumSounds = -1;
+                        field_66c[pRequest->BankSlot] = -1;
+
+                        int snd = pRequest->Sound;
+                        if (snd < 0 || snd >= (int)pOpus->numSounds)
+                        {
+                            CMemoryMgr::Free(pRequest->pBuffer);
+                            pRequest->Bank = -1; pRequest->BankSlot = -1; pRequest->Sound = -1;
+                            pRequest->pBuffer = NULL; pRequest->Status = BANK_REQUEST_FREE; field_666--;
+                            break;
+                        }
+                        tOpusSoundEntry ce = pOpus->comp[snd];
+                        UInt32 NumSectors = (ce.compSize >> 11) + 2;
+                        UInt32 absOffset = pRequest->Offset + ce.compOffset;
+                        UInt32 Sector = absOffset >> 11;
+                        // Prefix the buffer with 'OPU1' + comp entry so READING_SOUND can decode.
+                        UInt32 prefix = 4 + sizeof(tOpusSoundEntry);
+                        void *newBuf = CMemoryMgr::Malloc(prefix + (NumSectors << 11), 0);
+                        uint32_t omagic = 0x3155504Fu; /* 'OPU1' */
+                        memcpy(newBuf, &omagic, 4);
+                        memcpy((char *)newBuf + 4, &ce, sizeof(tOpusSoundEntry));
+                        char *readBuf = (char *)newBuf + prefix;
+                        pRequest->pData = readBuf + (absOffset - (Sector << 11));
+                        CMemoryMgr::Free(pRequest->pBuffer);
+                        pRequest->pBuffer = newBuf;
+                        pRequest->NumBytes = ce.pcmSize;
+                        CdStreamRead(field_66a, readBuf, field_20[pRequest->PackFile] | (Sector & CDSTREAM_SECTOR_MASK),
+                                     NumSectors);
+                        pRequest->Status = BANK_REQUEST_READING_SOUND;
+                        ChannelStatus = CDSTREAM_STATUS_READING;
+                    }
+                }
+                else if (pRequest->Sound == -1)
+                {
+                    // Original full bank (raw PCM).
                     memcpy(pRequest->pBankSlot->SRAMAddress + field_1c, pRequest->pData + sizeof(tBankHeader),
                            pRequest->NumBytes);
                     memcpy(m_pBankSlotData[pRequest->BankSlot].Sounds, ((tBankHeader *)pRequest->pData)->Sounds,
@@ -219,6 +431,7 @@ void CAEBankLoader::readAudioStreams()
                 }
                 else
                 {
+                    // Original single-sound: got header, now read the sound's PCM.
                     memcpy(m_pBankSlotData[pRequest->BankSlot].Sounds, ((tBankHeader *)pRequest->pData)->Sounds,
                            sizeof(tSound) * SFX_BANK_MAX_SOUNDS);
                     m_pBankSlotData[pRequest->BankSlot].Bank = -1;
@@ -259,9 +472,9 @@ void CAEBankLoader::readAudioStreams()
                 UInt32 NumSectors;
 
                 if (pRequest->Sound == -1)
-                    NumSectors = ((pRequest->NumBytes + sizeof(tBankHeader)) >> 11) + 2;
+                    NumSectors = ((pRequest->NumBytes + sizeof(tOpusBankHeader)) >> 11) + 2;
                 else
-                    NumSectors = 4;  // a lone sound's header and its first sectors
+                    NumSectors = 6;  // header probe: enough for tBankHeader or tOpusBankHeader
 
                 UInt32 Sector = pRequest->Offset >> 11;
 

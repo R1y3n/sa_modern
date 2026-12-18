@@ -10,6 +10,8 @@
 class CAEDataStream;
 
 // 0x28 bytes
+struct OpusStreamState;
+
 class CAEVorbisDecoder : public CAEStreamingDecoder
 {
     ov_callbacks m_Callbacks;  // 0x08
@@ -18,6 +20,7 @@ class CAEVorbisDecoder : public CAEStreamingDecoder
     bool m_bCheckLength;  // 0x1d: a stream shorter than 7 seconds doesn't initialise
     CAEDataStream *m_pDataStream;  // 0x20
     vorbis_info *m_pInfo;  // 0x24
+    OpusStreamState *m_pOpus;  // null for Vorbis, non-null for Ogg Opus
 
 public:
     CAEVorbisDecoder(CAEDataStream *dataStream, bool bStream);

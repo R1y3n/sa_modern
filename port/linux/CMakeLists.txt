@@ -116,6 +116,16 @@ else()
   message(STATUS "Linux port: audio null")
 endif()
 
+# Opus: SFX banks may be stored as Opus-compressed (decoded to PCM on load). The low-level libopus decoder is enough.
+if(PKG_CONFIG_FOUND)
+  pkg_check_modules(OPUS IMPORTED_TARGET opus)
+endif()
+if(OPUS_FOUND)
+  message(STATUS "Linux port: opus ${OPUS_VERSION} (SFX decode)")
+else()
+  message(STATUS "Linux port: opus not found (opus-encoded SFX will not decode)")
+endif()
+
 # The user tracks (phase 3, docs/linux-port.md#user-tracks): PC's AEUserRadioTrackManager.cpp compiled as it is (its
 # scan of "User Tracks", the tracks files, the play modes), with audio/usertracks_ffmpeg.cpp's QuickTime and Windows
 # Media decoders on FFmpeg (libavformat, libavcodec, libswresample); without FFmpeg, stubs/usertracks_null.cpp offers
@@ -261,6 +271,10 @@ endforeach()
 
 add_library(gtasa_game OBJECT ${GAME_SOURCES})
 target_link_libraries(gtasa_game PRIVATE gtasa_port_flags)
+if(OPUS_FOUND)
+  target_link_libraries(gtasa_game PRIVATE PkgConfig::OPUS)
+  target_compile_definitions(gtasa_game PRIVATE GTASA_HAVE_OPUS)
+endif()
 add_library(gtasa_renderware OBJECT ${RW_SOURCES})
 target_link_libraries(gtasa_renderware PRIVATE gtasa_port_flags)
 
@@ -649,6 +663,9 @@ if(METAL_FOUND)
 endif()
 if(OPENAL_FOUND)
   target_link_libraries(gta_sa PRIVATE PkgConfig::OPENAL)
+endif()
+if(OPUS_FOUND)
+  target_link_libraries(gta_sa PRIVATE PkgConfig::OPUS)
 endif()
 # the libraries loaded at run time (FFmpeg on Linux, shaderc for Vulkan) are looked for where the system keeps them,
 # and in the build's own folders of them that aren't the system's (a nix shell's), through the binary's RUNPATH
